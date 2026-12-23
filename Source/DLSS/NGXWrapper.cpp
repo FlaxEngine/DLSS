@@ -173,6 +173,7 @@ void NGXWrapper::Shutdown()
     _capabilityParameters = nullptr;
     NVSDK_NGX_Result result = NVSDK_NGX_Result_Fail;
     auto gpuDevice = GPUDevice::Instance;
+    gpuDevice->WaitForGPU(); // The last frames can still use the DLSS resources
     void* gpuDeviceNative = gpuDevice->GetNativePtr();
     switch (_rendererType)
     {
