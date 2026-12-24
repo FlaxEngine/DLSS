@@ -37,6 +37,8 @@ API_ENUM(Namespace="NVIDIA") enum class DLSSQuality
     Quality,
     // Ultra quality.
     UltraQuality,
+    // Native resolution anti-aliasing (DLAA), without upscaling.
+    DLAA,
 
     MAX
 };

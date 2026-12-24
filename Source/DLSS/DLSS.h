@@ -31,7 +31,7 @@ public:
     API_PROPERTY() DLSSSupport GetSupport() const;
 
     /// <summary>
-    /// DLSS upscaling quality.
+    /// DLSS upscaling quality. Unused when rendering at the full resolution, where DLSS runs as an anti-aliasing (DLAA) in place of TAA.
     /// </summary>
     API_FIELD() DLSSQuality Quality = DLSSQuality::Balanced;
 
@@ -51,6 +51,7 @@ public:
 
 private:
     void DelayInit();
+    void OnUpdate();
 
 public:
     // [GamePlugin]
