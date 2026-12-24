@@ -31,7 +31,9 @@ Now, open Flax Editor and add new `DLSS` settings (via *Content* window **New ->
 
 4. Test it out!
 
-Finally you can use DLSS for image upscaling. DLSS extension will be visible in Plugins window (under Rendering category). It implements `CustomUpscale` postFx to increase visual quality when using low-res rendering. To test it simply start the game and adjust the **Rendering Percentage** property in *Graphics Quality Window*. Use plugin API to adjust DLSS quality and setup proper `RenderingPercentage` of the game rendering based on optimal settings from NVIDIA.
+Finally you can use DLSS for image upscaling. DLSS extension will be visible in Plugins window (under Rendering category). It implements `CustomUpscale` postFx to increase visual quality when using low-res rendering. To test it simply start the game and adjust the **Render Scale** property in *Graphics Quality Window*. Use plugin API to adjust DLSS quality and setup proper `RenderScale` of the game rendering based on optimal settings from NVIDIA.
+
+When rendering at the full resolution (render scale 100%), DLSS runs without upscaling as an anti-aliasing (*DLAA*): it replaces *Temporal Anti-Aliasing* in every view that uses it. Views with other anti-aliasing modes are not affected.
 
 ## Supported Platforms
 

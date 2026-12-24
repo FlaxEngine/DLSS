@@ -1,5 +1,6 @@
 ﻿#include "NGXWrapper.h"
 #include "Engine/Core/Log.h"
+#include "Engine/Engine/Engine.h"
 #include "Engine/Engine/Time.h"
 #include "Engine/Engine/Globals.h"
 #include "Engine/Platform/FileSystem.h"
@@ -55,6 +56,8 @@ NVSDK_NGX_PerfQuality_Value GetQuality(DLSSQuality quality)
         return NVSDK_NGX_PerfQuality_Value_Balanced;
     case DLSSQuality::Quality:
         return NVSDK_NGX_PerfQuality_Value_MaxQuality;
+    case DLSSQuality::DLAA:
+        return NVSDK_NGX_PerfQuality_Value_DLAA;
     case DLSSQuality::UltraQuality:
     default:
         return NVSDK_NGX_PerfQuality_Value_UltraQuality;
@@ -62,7 +65,7 @@ NVSDK_NGX_PerfQuality_Value GetQuality(DLSSQuality quality)
 }
 
 template<typename T>
-void InitParams(T& evalParams, const NGXParams& params, RenderContext& renderContext, const Float2& pixelOffset)
+void InitParams(T& evalParams, const NGXParams& params, RenderContext& renderContext, const Float2& pixelOffset, bool reset)
 {
     Platform::MemoryClear(&evalParams, sizeof(evalParams));
     evalParams.InRenderSubrectDimensions.Width = params.SrcSize.X;
@@ -71,7 +74,7 @@ void InitParams(T& evalParams, const NGXParams& params, RenderContext& renderCon
     evalParams.InJitterOffsetY = pixelOffset.Y;
     evalParams.InMVScaleX = -(float)params.SrcSize.X; // scale motion vectors from normalized [-1;1] to pixel-space, flip the direction tho
     evalParams.InMVScaleY = -(float)params.SrcSize.Y;
-    evalParams.InReset = renderContext.Task->IsCameraCut;
+    evalParams.InReset = reset;
     evalParams.InFrameTimeDeltaInMsec = (float)Time::Draw.UnscaledDeltaTime.GetTotalMilliseconds();
 }
 
@@ -148,6 +151,8 @@ bool NGXWrapper::Initialize(uint32 appId, const StringAnsi& projectId, DLSSSuppo
         return true;
     }
 
+    _initialized = true;
+
     // Get capability parameters
     switch (_rendererType)
     {
@@ -166,6 +171,7 @@ bool NGXWrapper::Initialize(uint32 appId, const StringAnsi& projectId, DLSSSuppo
     if (NVSDK_NGX_FAILED(result) || !_capabilityParameters)
     {
         LOG(Error, "Failed to get NGX capability parameters. Error code: 0x{:x}, {}", (uint32)result, GetNGXResultAsString(result));
+        Shutdown();
         return true;
     }
     {
@@ -174,12 +180,12 @@ bool NGXWrapper::Initialize(uint32 appId, const StringAnsi& projectId, DLSSSuppo
         if (!available)
         {
             LOG(Warning, "DLSS is not available.");
+            Shutdown();
             return true;
         }
     }
 
     support = DLSSSupport::Supported;
-    _initialized = true;
     return false;
 }
 
@@ -193,6 +199,13 @@ void NGXWrapper::Shutdown()
     NVSDK_NGX_Result result = NVSDK_NGX_Result_Fail;
     auto gpuDevice = GPUDevice::Instance;
     void* gpuDeviceNative = gpuDevice->GetNativePtr();
+    if (_views.HasItems())
+    {
+        gpuDevice->WaitForGPU();
+        for (const View& view : _views)
+            ReleaseFeature(view.Handle);
+        _views.Clear();
+    }
     switch (_rendererType)
     {
     case RendererType::DirectX11:
@@ -214,8 +227,6 @@ void NGXWrapper::Shutdown()
 #endif
     }
     _parametersObject = nullptr;
-    _paramsHandle = nullptr;
-    _params = NGXParams();
     if (NVSDK_NGX_FAILED(result))
     {
         LOG(Error, "Failed to shutdown NGX. Error code: 0x{:x}, {}", (uint32)result, GetNGXResultAsString(result));
@@ -224,7 +235,7 @@ void NGXWrapper::Shutdown()
 
 void NGXWrapper::QueryRecommendedSettings(const Int2& displaySize, DLSSRecommendedSettings& output, DLSSQuality quality) const
 {
-    if (_initialized)
+    if (_initialized && quality != DLSSQuality::DLAA)
     {
         NVSDK_NGX_PerfQuality_Value dlssQuality = GetQuality(quality);
         uint32 renderOptimalX, renderOptimalY, renderMinX, renderMinY, renderMaxX, renderMaxY;
@@ -246,7 +257,46 @@ void NGXWrapper::QueryRecommendedSettings(const Int2& displaySize, DLSSRecommend
     output.ResolutionMax = displaySize;
 }
 
-void NGXWrapper::TemporalResolve(GPUContext* context, RenderContext& renderContext, GPUTexture* input, GPUTexture* output, DLSSQuality quality, const Float2& pixelOffset)
+void NGXWrapper::ReleaseFeature(NVSDK_NGX_Handle* handle) const
+{
+    NVSDK_NGX_Result result = NVSDK_NGX_Result_Fail;
+    switch (_rendererType)
+    {
+    case RendererType::DirectX11:
+        result = NVSDK_NGX_D3D11_ReleaseFeature(handle);
+        break;
+    case RendererType::DirectX12:
+        result = NVSDK_NGX_D3D12_ReleaseFeature(handle);
+        break;
+#if GRAPHICS_API_VULKAN
+    case RendererType::Vulkan:
+        result = NVSDK_NGX_VULKAN_ReleaseFeature(handle);
+        break;
+#endif
+    }
+    if (NVSDK_NGX_FAILED(result))
+    {
+        LOG(Warning, "Failed to release DLSS feature. Error code: 0x{:x}, {}", (uint32)result, GetNGXResultAsString(result));
+    }
+}
+
+void NGXWrapper::ReleaseUnusedViews()
+{
+    const uint64 frame = Engine::FrameCount;
+    for (int32 i = _views.Count() - 1; i >= 0; i--)
+    {
+        // Wait a few frames before releasing the replaced instance because GPU might still use it
+        const View& view = _views[i];
+        const uint64 maxAge = view.Buffers ? 60 : 8;
+        if (frame - view.LastFrameUsed > maxAge)
+        {
+            ReleaseFeature(view.Handle);
+            _views.RemoveAt(i);
+        }
+    }
+}
+
+bool NGXWrapper::TemporalResolve(GPUContext* context, RenderContext& renderContext, GPUTexture* input, GPUTexture* output, DLSSQuality quality, const Float2& pixelOffset)
 {
     ASSERT(_initialized);
     NVSDK_NGX_Result result = NVSDK_NGX_Result_Fail;
@@ -257,9 +307,30 @@ void NGXWrapper::TemporalResolve(GPUContext* context, RenderContext& renderConte
     params.SrcSize = input->Size();
     params.DstSize = output->Size();
     params.Quality = quality;
-    if (params != _params)
+
+    // Find DLSS instance for the current view (each one needs its own temporal history)
+    const uint64 frame = Engine::FrameCount;
+    NVSDK_NGX_Handle* handle = nullptr;
+    bool reset = renderContext.Task->IsCameraCut;
+    for (View& view : _views)
     {
-        _params = params;
+        if (view.Buffers != renderContext.Buffers)
+            continue;
+        if (view.Params == params)
+        {
+            handle = view.Handle;
+            reset |= frame - view.LastFrameUsed > 8; // History is outdated if DLSS was not used for a while
+            view.LastFrameUsed = frame;
+        }
+        else
+        {
+            view.Buffers = nullptr;
+        }
+        break;
+    }
+    if (!handle)
+    {
+        reset = true;
         NVSDK_NGX_DLSS_Create_Params createParams;
         Platform::MemoryClear(&createParams, sizeof(createParams));
         createParams.Feature.InWidth = params.SrcSize.X;
@@ -278,26 +349,34 @@ void NGXWrapper::TemporalResolve(GPUContext* context, RenderContext& renderConte
         case RendererType::DirectX11:
             if (!_parametersObject)
                 NVSDK_NGX_D3D11_AllocateParameters(&_parametersObject);
-            result = NGX_D3D11_CREATE_DLSS_EXT((ID3D11DeviceContext*)contextNative, &_paramsHandle, _parametersObject, &createParams);
+            if (_parametersObject)
+                _parametersObject->Set(NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1); // Don't cache memory of the released instances
+            result = NGX_D3D11_CREATE_DLSS_EXT((ID3D11DeviceContext*)contextNative, &handle, _parametersObject, &createParams);
             break;
         case RendererType::DirectX12:
             if (!_parametersObject)
                 NVSDK_NGX_D3D12_AllocateParameters(&_parametersObject);
-            result = NGX_D3D12_CREATE_DLSS_EXT((ID3D12GraphicsCommandList*)contextNative, 1, 1, &_paramsHandle, _parametersObject, &createParams);
+            if (_parametersObject)
+                _parametersObject->Set(NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1); // Don't cache memory of the released instances
+            result = NGX_D3D12_CREATE_DLSS_EXT((ID3D12GraphicsCommandList*)contextNative, 1, 1, &handle, _parametersObject, &createParams);
             break;
 #if GRAPHICS_API_VULKAN
         case RendererType::Vulkan:
             if (!_parametersObject)
                 NVSDK_NGX_VULKAN_AllocateParameters(&_parametersObject);
-            result = NGX_VULKAN_CREATE_DLSS_EXT((VkCommandBuffer)contextNative, 1, 1, &_paramsHandle, _parametersObject, &createParams);
+            if (_parametersObject)
+                _parametersObject->Set(NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1); // Don't cache memory of the released instances
+            result = NGX_VULKAN_CREATE_DLSS_EXT((VkCommandBuffer)contextNative, 1, 1, &handle, _parametersObject, &createParams);
             break;
 #endif
         }
         if (NVSDK_NGX_FAILED(result))
         {
             LOG(Error, "Failed to create params. Error code: 0x{:x}, {}", (uint32)result, GetNGXResultAsString(result));
-            return;
+            return true;
         }
+        LOG(Info, "Created DLSS instance {}x{} -> {}x{}", params.SrcSize.X, params.SrcSize.Y, params.DstSize.X, params.DstSize.Y);
+        _views.Add({ renderContext.Buffers, params, handle, frame });
     }
 
     // Put resources into proper state
@@ -321,23 +400,23 @@ void NGXWrapper::TemporalResolve(GPUContext* context, RenderContext& renderConte
     case RendererType::DirectX11:
         {
             NVSDK_NGX_D3D11_DLSS_Eval_Params evalParams;
-            InitParams(evalParams, params, renderContext, pixelOffset);
+            InitParams(evalParams, params, renderContext, pixelOffset, reset);
             evalParams.Feature.pInOutput = (ID3D11Resource*)output->GetNativePtr();
             evalParams.Feature.pInColor = (ID3D11Resource*)input->GetNativePtr();
             evalParams.pInDepth = (ID3D11Resource*)renderContext.Task->Buffers->DepthBuffer->GetNativePtr();
             evalParams.pInMotionVectors = renderContext.Task->Buffers->MotionVectors ? (ID3D11Resource*)renderContext.Task->Buffers->MotionVectors->GetNativePtr() : nullptr;
-            result = NGX_D3D11_EVALUATE_DLSS_EXT((ID3D11DeviceContext*)contextNative, _paramsHandle, _parametersObject, &evalParams);
+            result = NGX_D3D11_EVALUATE_DLSS_EXT((ID3D11DeviceContext*)contextNative, handle, _parametersObject, &evalParams);
             break;
         }
     case RendererType::DirectX12:
         {
             NVSDK_NGX_D3D12_DLSS_Eval_Params evalParams;
-            InitParams(evalParams, params, renderContext, pixelOffset);
+            InitParams(evalParams, params, renderContext, pixelOffset, reset);
             evalParams.Feature.pInOutput = (ID3D12Resource*)output->GetNativePtr();
             evalParams.Feature.pInColor = (ID3D12Resource*)input->GetNativePtr();
             evalParams.pInDepth = (ID3D12Resource*)renderContext.Task->Buffers->DepthBuffer->GetNativePtr();
             evalParams.pInMotionVectors = renderContext.Task->Buffers->MotionVectors ? (ID3D12Resource*)renderContext.Task->Buffers->MotionVectors->GetNativePtr() : nullptr;
-            result = NGX_D3D12_EVALUATE_DLSS_EXT((ID3D12GraphicsCommandList*)contextNative, _paramsHandle, _parametersObject, &evalParams);
+            result = NGX_D3D12_EVALUATE_DLSS_EXT((ID3D12GraphicsCommandList*)contextNative, handle, _parametersObject, &evalParams);
 
             // Ensure that root signature and descriptor heaps are properly set after DLSS modified them
             context->ForceRebindDescriptors();
@@ -347,13 +426,13 @@ void NGXWrapper::TemporalResolve(GPUContext* context, RenderContext& renderConte
     case RendererType::Vulkan:
         {
             NVSDK_NGX_VK_DLSS_Eval_Params evalParams;
-            InitParams(evalParams, params, renderContext, pixelOffset);
+            InitParams(evalParams, params, renderContext, pixelOffset, reset);
             NVSDK_NGX_Resource_VK outputVk, inputVk, depthBufferVk, motionVectorsVk;
             GetVulkanResource(outputVk, output, evalParams.Feature.pInOutput);
             GetVulkanResource(inputVk, input, evalParams.Feature.pInColor);
             GetVulkanResource(depthBufferVk, renderContext.Task->Buffers->DepthBuffer, evalParams.pInDepth);
             GetVulkanResource(motionVectorsVk, renderContext.Task->Buffers->MotionVectors, evalParams.pInMotionVectors);
-            result = NGX_VULKAN_EVALUATE_DLSS_EXT((VkCommandBuffer)contextNative, _paramsHandle, _parametersObject, &evalParams);
+            result = NGX_VULKAN_EVALUATE_DLSS_EXT((VkCommandBuffer)contextNative, handle, _parametersObject, &evalParams);
             break;
         }
 #endif
@@ -361,7 +440,8 @@ void NGXWrapper::TemporalResolve(GPUContext* context, RenderContext& renderConte
     if (NVSDK_NGX_FAILED(result))
     {
         LOG(Error, "Failed to evaluate DLSS. Error code: 0x{:x}, {}", (uint32)result, GetNGXResultAsString(result));
-        return;
+        return true;
     }
     context->ResetState();
+    return false;
 }

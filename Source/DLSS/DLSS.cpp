@@ -3,6 +3,7 @@
 #include "DLSSSettings.h"
 #include "Engine/Core/Log.h"
 #include "Engine/Core/Config/GameSettings.h"
+#include "Engine/Engine/Engine.h"
 #include "Engine/Content/Content.h"
 #include "Engine/Content/JsonAsset.h"
 #include "Engine/Graphics/RenderTask.h"
@@ -62,6 +63,11 @@ void DLSS::DelayInit()
     }
 }
 
+void DLSS::OnUpdate()
+{
+    _ngx.ReleaseUnusedViews();
+}
+
 void DLSS::Initialize()
 {
     GamePlugin::Initialize();
@@ -69,6 +75,7 @@ void DLSS::Initialize()
     // TODO: apply global mip bias to texture groups samplers to increase texturing quality
     PostFx = New<DLSSPostFx>();
     SceneRenderTask::AddGlobalCustomPostFx(PostFx);
+    Engine::Update.Bind<DLSS, &DLSS::OnUpdate>(this);
 
     const auto settings = DLSSSettings::Get();
     _support = DLSSSupport::NotSupported;
@@ -82,6 +89,7 @@ void DLSS::Deinitialize()
 {
     if (PostFx)
     {
+        Engine::Update.Unbind<DLSS, &DLSS::OnUpdate>(this);
         SceneRenderTask::RemoveGlobalCustomPostFx(PostFx);
         PostFx->DeleteObject();
         PostFx = nullptr;
